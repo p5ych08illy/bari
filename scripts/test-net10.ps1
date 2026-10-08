@@ -19,6 +19,28 @@ function Invoke-Bari([string[]] $BariArguments) {
 }
 Push-Location $testRoot
 try {
+    if ($IsWindows) {
+        # Use a real, hidden console: redirected startup checks miss OEM code pages.
+        $hostCommand = if ([IO.Path]::GetExtension($BariPath) -eq '.dll') {
+            'dotnet "' + $BariPath + '"'
+        } else {
+            '"' + $BariPath + '"'
+        }
+        foreach ($codePage in @(850, 852, 65001)) {
+            $consoleOutput = Join-Path $testRoot "console-$codePage.out"
+            $consoleError = Join-Path $testRoot "console-$codePage.err"
+            $consoleArguments = '/d /c "chcp ' + $codePage + ' >nul && ' + $hostCommand + ' -v help build"'
+            $consoleProcess = Start-Process -FilePath $env:ComSpec -ArgumentList $consoleArguments `
+                -WindowStyle Hidden -WorkingDirectory $testRoot -Wait -PassThru `
+                -RedirectStandardOutput $consoleOutput -RedirectStandardError $consoleError
+            $verboseOutput = Get-Content -LiteralPath $consoleOutput -Raw
+            if ($consoleProcess.ExitCode -ne 0 -or $verboseOutput -notmatch 'INFO - Verbose logging to console enabled\.') {
+                $startupError = Get-Content -LiteralPath $consoleError -Raw
+                throw "Verbose startup failed for console code page ${codePage}: $startupError"
+            }
+        }
+    }
+
     Invoke-Bari @('--target', 'release', 'rebuild', 'main')
     $message = & dotnet target/main/Smoke.dll
     if ($LASTEXITCODE -ne 0) { throw 'The .NET 10 executable failed.' }

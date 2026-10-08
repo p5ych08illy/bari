@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text;
 using Bari.Console.UI;
 using Bari.Core;
 using Bari.Core.Build;
@@ -149,6 +150,9 @@ namespace Bari.Console
 
         private static void EnableConsoleDebugLog()
         {
+            // The native console appender needs the console's OEM code page on .NET.
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+
             log4net.Appender.IAppender appender;
             var consoleAppender = new log4net.Appender.ColoredConsoleAppender
                 {
