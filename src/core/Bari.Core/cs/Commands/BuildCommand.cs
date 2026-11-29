@@ -206,6 +206,7 @@ Example: `bari build --dump` or `bari build HelloWorldModule --dump`
             var productOutput = targetRoot.GetChildDirectory(product.Name, createIfMissing: true);
 
             var copyResultsStep = coreBuilderFactory.CreateCopyResultBuilder(rootBuilder, productOutput);
+            copyResultsStep.SynchronizeProductOutput = true;
             context.AddBuilder(copyResultsStep);
 
             var resultBuilders = new List<IPostProcessor>();

@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics.Contracts;
+using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using Bari.Core.Exceptions;
@@ -89,18 +90,23 @@ namespace Bari.Core.Build.Cache
 
                         if (cache.Contains(buildKey, currentFingerprint))
                         {
-                            log.DebugFormat("Restoring cached build outputs for {0}", buildKey);
-                            return cache.Restore(buildKey, targetDir, aggressive, agressiveModeExceptions);
+                            try
+                            {
+                                log.DebugFormat("Restoring cached build outputs for {0}", buildKey);
+                                return cache.Restore(buildKey, targetDir, aggressive, agressiveModeExceptions);
+                            }
+                            catch (InvalidDataException exception)
+                            {
+                                log.WarnFormat("Discarding invalid build cache for {0}: {1}", buildKey, exception.Message);
+                            }
                         }
-                        else
-                        {
-                            log.DebugFormat("Running builder {0}", buildKey);
-                            var files = wrappedBuilder.Run(context);
 
-                            log.DebugFormat("Storing build outputs of {0}", buildKey);
-                            cache.Store(buildKey, currentFingerprint, files, targetDir);
-                            return files;
-                        }
+                        log.DebugFormat("Running builder {0}", buildKey);
+                        var files = wrappedBuilder.Run(context);
+
+                        log.DebugFormat("Storing build outputs of {0}", buildKey);
+                        cache.Store(buildKey, currentFingerprint, files, targetDir);
+                        return files;
                     }
                     catch (Exception ex)
                     {
