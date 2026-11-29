@@ -119,6 +119,16 @@ namespace Bari.Plugins.Csharp.VisualStudio
                 writer.WriteAttributeString("Project", "Sdk.targets");
                 writer.WriteAttributeString("Sdk", "Microsoft.NET.Sdk" + (csharpParams.IsSDKSpecified ? ("." + csharpParams.SDK) : ""));
                 writer.WriteEndElement();
+
+                // The SDK imports can change IntermediateOutputPath and set the default assembly info path.
+                // Normalize that default after evaluation to keep WriteCodeFragment within MAX_PATH.
+                writer.WriteStartElement("PropertyGroup");
+                writer.WriteStartElement("GeneratedAssemblyInfoFile");
+                writer.WriteAttributeString("Condition",
+                    "'$(GeneratedAssemblyInfoFile)' == '$(IntermediateOutputPath)$(MSBuildProjectName).AssemblyInfo$(DefaultLanguageSourceExtension)'");
+                writer.WriteString("$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(GeneratedAssemblyInfoFile)'))");
+                writer.WriteEndElement();
+                writer.WriteEndElement();
             }
             writer.WriteEndElement();
             writer.Flush();
