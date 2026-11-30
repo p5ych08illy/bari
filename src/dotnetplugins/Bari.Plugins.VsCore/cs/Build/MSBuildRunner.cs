@@ -17,7 +17,7 @@ namespace Bari.Plugins.VsCore.Build
     /// Builder for running MSBuild on a Visual Studio solution file.
     /// </summary>
     [AggressiveCacheRestore(Exceptions = new[] { @".+\.vshost\.exe$" })]
-    public class MSBuildRunner : BuilderBase<MSBuildRunner>, IEquatable<MSBuildRunner>
+    public class MSBuildRunner : BuilderBase<MSBuildRunner>, IEquatable<MSBuildRunner>, ITracksBuildOutputs
     {
         private readonly SlnBuilder slnBuilder;
         private readonly TargetRelativePath slnPath;
@@ -25,6 +25,7 @@ namespace Bari.Plugins.VsCore.Build
         private readonly bool includeOutputSubdirectories;
         private readonly IFileSystemDirectory targetRoot;
         private readonly IMSBuild msbuild;
+        private Dictionary<string, HashSet<string>> previousRuntimeFiles;
 
         /// <summary>
         /// Constructs the builder
@@ -73,7 +74,7 @@ namespace Bari.Plugins.VsCore.Build
         /// </summary>
         public override string Uid
         {
-            get { return slnBuilder.Uid + (includeOutputSubdirectories ? "__with-subdirs" : "__root-files"); }
+            get { return slnBuilder.Uid + "__output-manifest-v2" + (includeOutputSubdirectories ? "__with-subdirs" : "__root-files"); }
         }
 
         public override IEnumerable<IBuilder> Prerequisites
@@ -93,105 +94,114 @@ namespace Bari.Plugins.VsCore.Build
                 throw new Exception(String.Format("Unexpected removal of msbuild runner's source: {0}", slnBuilder));
         }
 
-        /// <summary>
-        /// Runs this builder
-        /// </summary>
-        /// <param name="context"> </param>
-        /// <returns>Returns a set of generated files, in target relative paths</returns>
+        public void CaptureOutputOwnership()
+        {
+            previousRuntimeFiles = new Dictionary<string, HashSet<string>>(OutputManifest.PathComparer);
+            foreach (var projects in ProjectsByOutputDirectory())
+            {
+                var directory = targetRoot.GetChildDirectory(projects.Key, createIfMissing: true);
+                var previous = RuntimeDeploymentFiles.Read(directory, DependencyManifests(projects), runtimePacksOnly: true);
+                var manifest = new OutputManifest(targetRoot, directory, "msbuild");
+                previous.UnionWith(manifest.Read());
+                previousRuntimeFiles.Add(projects.Key, previous);
+
+                // Persist the provenance before MSBuild/cache restore replaces the .deps.json
+                // files. If either fails, a subsequent build still knows the old runtime assets.
+                if (previous.Count > 0)
+                    manifest.Write(previous);
+            }
+        }
+
+        /// <summary>Runs MSBuild and publishes the outputs of the selected projects.</summary>
         public override ISet<TargetRelativePath> Run(IBuildContext context)
         {
-            var targetDirs = new HashSet<string>(slnBuilder.Projects.Select(GetTargetDir));
-            
+            if (previousRuntimeFiles == null)
+                CaptureOutputOwnership();
+
             msbuild.Run(targetRoot, slnPath, restore);
+            targetRoot.InvalidateCacheFileData();
 
-            // Collecting all the files in 'targetdir/modulename' directories as results            
             var outputs = new HashSet<TargetRelativePath>();
-
-            foreach (var targetDir in targetDirs)
+            foreach (var projects in ProjectsByOutputDirectory())
             {
-                var moduleTargetDir = targetRoot.GetChildDirectory(targetDir);
-                if (moduleTargetDir != null)
-                {
-                    foreach (var fileName in EnumerateOutputFiles(moduleTargetDir, includeOutputSubdirectories))
-                    {
-                        var relativePath = new TargetRelativePath(targetDir, fileName);
-                        outputs.Add(relativePath);
-                    }
-                }
-            }
+                var directory = targetRoot.GetChildDirectory(projects.Key);
+                if (directory == null)
+                    continue;
 
-            foreach (var targetDir in targetDirs)
-                outputs.ExceptWith(context.GetAllResultsIn(new TargetRelativePath(targetDir, String.Empty)));
+                // Preserve discovery of existing MSBuild outputs when compile/copy targets are
+                // up to date, including dependency artifacts and files produced by custom targets.
+                var retired = new HashSet<string>(previousRuntimeFiles[projects.Key], OutputManifest.PathComparer);
+                if (retired.Count > 0)
+                {
+                    var activeAssets = RuntimeDeploymentFiles.Read(directory, DependencyManifests(directory), runtimePacksOnly: false);
+                    retired.ExceptWith(activeAssets);
+                    retired.ExceptWith(PrimaryProjectFiles(projects));
+                }
+
+                foreach (var file in EnumerateOutputFiles(directory))
+                {
+                    if (!retired.Contains(file))
+                        outputs.Add(new TargetRelativePath(projects.Key, file));
+                }
+
+                outputs.ExceptWith(context.GetAllResultsIn(new TargetRelativePath(projects.Key, String.Empty)));
+            }
 
             return outputs;
         }
 
-        private static IEnumerable<string> EnumerateOutputFiles(IFileSystemDirectory directory, bool includeSubdirectories, string relativePath = "")
+        public void ReconcileOutputs(IBuildContext context, ISet<TargetRelativePath> outputs)
+        {
+            var filesByDirectory = outputs.ToLookup(file => file.RelativeRoot, file => file.RelativePath, OutputManifest.PathComparer);
+            foreach (var projects in ProjectsByOutputDirectory())
+            {
+                var directory = targetRoot.GetChildDirectory(projects.Key, createIfMissing: true);
+                var manifest = new OutputManifest(targetRoot, directory, "msbuild");
+                var previous = previousRuntimeFiles[projects.Key];
+                directory.InvalidateCacheFileData();
+                var dependencyManifests = DependencyManifests(directory);
+                var activeRuntime = RuntimeDeploymentFiles.Read(directory, dependencyManifests, runtimePacksOnly: true);
+                if (previous.Count > 0)
+                {
+                    // Preserve shared assets still declared by other executables in this module.
+                    var activeAssets = RuntimeDeploymentFiles.Read(directory, dependencyManifests, runtimePacksOnly: false);
+                    var prerequisiteFiles = context.GetAllResultsIn(new TargetRelativePath(projects.Key, String.Empty))
+                        .Select(file => Path.GetRelativePath(projects.Key, file));
+                    manifest.DeleteExcept(previous, activeAssets.Concat(filesByDirectory[projects.Key])
+                        .Concat(prerequisiteFiles).Concat(PrimaryProjectFiles(projects)));
+                }
+
+                if (previous.Count > 0 || activeRuntime.Count > 0)
+                    manifest.Write(activeRuntime);
+            }
+        }
+
+        private IEnumerable<IGrouping<string, Project>> ProjectsByOutputDirectory() =>
+            slnBuilder.Projects.GroupBy(project => project.RelativeTargetPath, OutputManifest.PathComparer);
+
+        private static string[] DependencyManifests(IEnumerable<Project> projects) =>
+            projects.Select(project => project.Name + ".deps.json").ToArray();
+
+        private static string[] DependencyManifests(IFileSystemDirectory directory) =>
+            directory.Files.Where(file => file.EndsWith(".deps.json", StringComparison.OrdinalIgnoreCase)).ToArray();
+
+        private static IEnumerable<string> PrimaryProjectFiles(IEnumerable<Project> projects) =>
+            projects.SelectMany(project => new[] { project.Name + ".dll", project.Name + ".exe" });
+
+        private IEnumerable<string> EnumerateOutputFiles(IFileSystemDirectory directory, string relativePath = "")
         {
             directory.InvalidateCacheFileData();
-            foreach (var fileName in directory.Files)
-                yield return Path.Combine(relativePath, fileName);
+            foreach (var file in directory.Files)
+                yield return Path.Combine(relativePath, file);
 
-            // SDK packages can deploy content and native assets below Lib/, runtimes/,
-            // or culture directories. Suites which need these in product output can opt in.
-            if (includeSubdirectories)
+            if (includeOutputSubdirectories)
             {
                 foreach (var child in directory.ChildDirectories)
-                    foreach (var fileName in EnumerateOutputFiles(directory.GetChildDirectory(child), true, Path.Combine(relativePath, child)))
-                        yield return fileName;
-            }
-        }
-
-        private IEnumerable<TargetRelativePath> GetDependencyResults(IBuildContext context)
-        {
-            return GetDependencyResults(context, this);
-        }
-
-        private IEnumerable<TargetRelativePath> GetDependencyResults(IBuildContext context, IBuilder node)
-        {
-            var referenceBuilder = node as IReferenceBuilder;
-            if (referenceBuilder != null)
-            {
-                foreach (var depSource in context.GetResults(referenceBuilder))
                 {
-                    foreach (var project in slnBuilder.Projects)
-                    {
-                        if (project.References.Contains(referenceBuilder.Reference))
-                        {
-                            // We expect the msbuild compilation to copy these dependencies to the module target directory
-                            yield return new TargetRelativePath(project.RelativeTargetPath, Path.GetFileName(depSource.RelativePath));
-                        }
-                    }
+                    foreach (var file in EnumerateOutputFiles(directory.GetChildDirectory(child), Path.Combine(relativePath, child)))
+                        yield return file;
                 }
             }
-            else
-            {
-                foreach (var result in context.GetDependencies(node).SelectMany(child => GetDependencyResults(context, child)))
-                    yield return result;
-            }
-        }
-
-        private IEnumerable<TargetRelativePath> GetExpectedProjectOutputs(Project project)
-        {
-            yield return new TargetRelativePath(project.RelativeTargetPath, project.Name + ".runtimeconfig.json");
-            yield return new TargetRelativePath(project.RelativeTargetPath, project.Name + ".deps.json");
-            yield return new TargetRelativePath(project.RelativeTargetPath, project.Name + ".dll");
-            yield return new TargetRelativePath(project.RelativeTargetPath, project.Name + ".exe");
-            yield return new TargetRelativePath(project.RelativeTargetPath, project.Name + ".pdb");
-            if (project.HasNonEmptySourceSet("appconfig"))
-            {
-                yield return new TargetRelativePath(project.RelativeTargetPath, project.Name + "exe.config");
-                yield return new TargetRelativePath(project.RelativeTargetPath, project.Name + "dll.config");
-            }
-        }
-
-        private string GetTargetDir(Project project)
-        {
-            var name = project.Module.Name;
-            if (project is TestProject)
-                return name + ".tests";
-            else
-                return name;
         }
 
         public override bool CanRun()

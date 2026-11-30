@@ -4,6 +4,8 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,6 +25,12 @@ namespace Bari.Core.Build.Cache
 
         private const string DepsFileName = ".deps";
         private const string NamesFileName = ".names";
+        private const string SnapshotFileName = ".snapshot";
+        private const string PendingFileName = ".pending";
+
+        private sealed record SnapshotManifest(string NamesHash, string FingerprintHash, long[] PayloadLengths);
+        private sealed record CachedOutput(TargetRelativePath Path, string PayloadFile);
+        private sealed record CacheSnapshot(byte[] Fingerprint, IReadOnlyList<CachedOutput> Outputs);
 
         private readonly Lazy<IFileSystemDirectory> cacheRoot;
         private readonly IProtocolSerializer protocolSerializer;
@@ -83,8 +91,21 @@ namespace Bari.Core.Build.Cache
             {
                 var cacheDir = cacheRoot.Value.GetChildDirectory(GetCacheDirectoryName(builder), createIfMissing: true);
 
+                // Publish the cache entry only after writing its entire payload and metadata.
+                // A process stopped at any earlier point leaves a cache miss.
+                using (cacheDir.CreateTextFile(PendingFileName)) { }
+                if (cacheDir.Exists(DepsFileName))
+                    cacheDir.DeleteFile(DepsFileName);
+
+                var payloadLengths = SaveOutputs(outputs, targetRoot, cacheDir);
                 SaveDependencyFingerprint(fingerprint, cacheDir);
-                SaveOutputs(outputs, targetRoot, cacheDir);
+                var manifest = new SnapshotManifest(
+                    HashText(ReadText(cacheDir, NamesFileName)),
+                    Convert.ToHexString(SHA256.HashData(ReadBytes(cacheDir, DepsFileName))),
+                    payloadLengths);
+                using (var file = cacheDir.CreateTextFile(SnapshotFileName))
+                    file.Write(JsonSerializer.Serialize(manifest));
+                cacheDir.DeleteFile(PendingFileName);
             }
             finally
             {
@@ -107,34 +128,13 @@ namespace Bari.Core.Build.Cache
             lck.EnterReadLock();
             try
             {
-                var dirName = GetCacheDirectoryName(builder);
-                if (cacheRoot.Value.ChildDirectories.Contains(dirName))
-                {
-                    var cacheDir = cacheRoot.Value.GetChildDirectory(dirName);
-                    if (cacheDir.Files.Contains(DepsFileName))
-                    {
-                        using (var depsStream = cacheDir.ReadBinaryFile(DepsFileName))
-                        using (var memStream = new MemoryStream())                            
-                        {
-                            fingerprint.Save(protocolSerializer, memStream);
+                var snapshot = ReadSnapshot(builder, GetCacheDirectory(builder));
+                if (snapshot == null)
+                    return false;
 
-                            if (depsStream.Length != memStream.Length)
-                                return false;
-
-                            var buf1 = memStream.ToArray();
-                            var buf2 = new byte[depsStream.Length];
-                            depsStream.ReadExactly(buf2);
-
-                            for (int i = 0; i < buf1.Length; i++)
-                                if (buf1[i] != buf2[i])
-                                    return false;
-
-                            return true;
-                        }
-                    }
-                }
-
-                return false;
+                using var current = new MemoryStream();
+                fingerprint.Save(protocolSerializer, current);
+                return current.ToArray().SequenceEqual(snapshot.Fingerprint);
             }
             finally
             {
@@ -153,16 +153,7 @@ namespace Bari.Core.Build.Cache
             lck.EnterReadLock();
             try
             {
-                var dirName = GetCacheDirectoryName(builder);
-                if (cacheRoot.Value.ChildDirectories.Contains(dirName))
-                {
-                    var cacheDir = cacheRoot.Value.GetChildDirectory(dirName);
-                    if (cacheDir.Files.Contains(DepsFileName))
-                    {
-                        return true;
-                    }
-                }
-                return false;
+                return ReadSnapshot(builder, GetCacheDirectory(builder)) != null;
             }
             finally
             {
@@ -190,59 +181,108 @@ namespace Bari.Core.Build.Cache
             lck.EnterReadLock();
             try
             {
-                var dirName = GetCacheDirectoryName(builder);
-                if (cacheRoot.Value.ChildDirectories.Contains(dirName))
+                var cacheDir = GetCacheDirectory(builder);
+                var snapshot = ReadSnapshot(builder, cacheDir);
+                if (snapshot == null)
+                    throw new InvalidDataException("Incomplete build cache snapshot: " + builder);
+
+                var result = new HashSet<TargetRelativePath>();
+                foreach (var output in snapshot.Outputs)
                 {
-                    var cacheDir = cacheRoot.Value.GetChildDirectory(dirName);
-                    if (cacheDir.Files.Contains(NamesFileName))
+                    if (output.PayloadFile != null)
                     {
-                        using (var reader = cacheDir.ReadTextFile(NamesFileName))
+                        var fullPath = (string)output.Path;
+                        if (aggressive && BeAggressive(aggressiveExceptions, fullPath))
+                            cacheDir.CopyFile(output.PayloadFile, targetRoot, fullPath);
+                        else
                         {
-                            var result = new HashSet<TargetRelativePath>();
+                            if (aggressive)
+                                log.DebugFormat("Agressive cache restore is disabled for file {0}", fullPath);
 
-                            int idx = 0;
-                            string line;
-                            while ((line = reader.ReadLine()) != null)
-                            {
-                                var parts = line.Split(';');
-                                if (parts.Length == 2)
-                                {
-                                    var relativeRoot = parts[0];
-                                    var relativePath = parts[1];
-                                    var fullPath = Path.Combine(relativeRoot, relativePath);
-
-                                    var cacheFileName = idx.ToString(CultureInfo.InvariantCulture);
-
-                                    // It is possible that only a file name (a virtual file) was cached without any contents:
-                                    if (cacheDir.Exists(cacheFileName))
-                                    {
-                                        if (aggressive && BeAggressive(aggressiveExceptions, fullPath))
-                                            cacheDir.CopyFile(cacheFileName, targetRoot, fullPath);
-                                        else
-                                        {
-                                            if (aggressive)
-                                                log.DebugFormat("Agressive cache restore is disabled for file {0}", fullPath);
-
-                                            CopyIfDifferent(cacheDir, cacheFileName, targetRoot, fullPath);
-                                        }
-                                    }
-
-                                    result.Add(new TargetRelativePath(relativeRoot, relativePath));
-                                }
-                                idx++;
-                            }
-
-                            return result;
+                            CopyIfDifferent(cacheDir, output.PayloadFile, targetRoot, fullPath);
                         }
                     }
+                    result.Add(output.Path);
                 }
-
-                return new HashSet<TargetRelativePath>();
+                return result;
             }
             finally
             {
                 lck.ExitReadLock();
             }
+        }
+
+        private IFileSystemDirectory GetCacheDirectory(BuildKey builder) =>
+            cacheRoot.Value.GetChildDirectory(GetCacheDirectoryName(builder));
+
+        private CacheSnapshot ReadSnapshot(BuildKey builder, IFileSystemDirectory cacheDir)
+        {
+            if (cacheDir == null || cacheDir.Exists(PendingFileName) ||
+                !cacheDir.Exists(DepsFileName) || !cacheDir.Exists(NamesFileName))
+                return null;
+
+            var hasManifest = cacheDir.Exists(SnapshotFileName);
+            // Only verified snapshots may drive output deletion. Other builders may
+            // continue to reuse legacy snapshots such as downloaded dependencies.
+            if (!hasManifest && typeof(ITracksBuildOutputs).IsAssignableFrom(builder.Type))
+                return null;
+
+            try
+            {
+                cacheDir.InvalidateCacheFileData();
+                var fingerprint = ReadBytes(cacheDir, DepsFileName);
+                var names = ReadText(cacheDir, NamesFileName);
+                var manifest = hasManifest ? JsonSerializer.Deserialize<SnapshotManifest>(ReadText(cacheDir, SnapshotFileName)) : null;
+                if (hasManifest && (manifest?.PayloadLengths == null ||
+                    manifest.NamesHash != HashText(names) ||
+                    manifest.FingerprintHash != Convert.ToHexString(SHA256.HashData(fingerprint))))
+                    return null;
+
+                using var reader = new StringReader(names);
+                var outputs = new List<CachedOutput>();
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    var parts = line.Split(';');
+                    var index = outputs.Count;
+                    if (parts.Length != 2 || (manifest != null && index >= manifest.PayloadLengths.Length))
+                        return null;
+
+                    var fileName = index.ToString(CultureInfo.InvariantCulture);
+                    var exists = cacheDir.Exists(fileName);
+                    var length = manifest == null ? (exists ? cacheDir.GetFileSize(fileName) : -1) : manifest.PayloadLengths[index];
+                    if (length < -1 || (length >= 0 && (!exists || cacheDir.GetFileSize(fileName) != length)))
+                        return null;
+
+                    outputs.Add(new CachedOutput(new TargetRelativePath(parts[0], parts[1]), length < 0 ? null : fileName));
+                }
+
+                if ((manifest != null && outputs.Count != manifest.PayloadLengths.Length) || cacheDir.Exists(PendingFileName))
+                    return null;
+
+                return new CacheSnapshot(fingerprint, outputs);
+            }
+            catch (Exception error) when (error is IOException or JsonException or ArgumentException)
+            {
+                log.WarnFormat("Could not read build cache {0}: {1}", builder, error.Message);
+                return null;
+            }
+        }
+
+        private static string HashText(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+
+        private static byte[] ReadBytes(IFileSystemDirectory directory, string name)
+        {
+            using var file = directory.ReadBinaryFile(name);
+            using var content = new MemoryStream();
+            file.CopyTo(content);
+            return content.ToArray();
+        }
+
+        private static string ReadText(IFileSystemDirectory directory, string name)
+        {
+            using var file = directory.ReadTextFile(name);
+            return file.ReadToEnd();
         }
 
         private static bool BeAggressive(IEnumerable<Regex> aggressiveExceptions, string fullPath)
@@ -314,34 +354,42 @@ namespace Bari.Core.Build.Cache
         /// <param name="outputs">Build outputs to be copied</param>
         /// <param name="targetRoot">Root directory for the build outputs</param>
         /// <param name="cacheDir">Target directory for the copy operation</param>
-        private void SaveOutputs(IEnumerable<TargetRelativePath> outputs, IFileSystemDirectory targetRoot, IFileSystemDirectory cacheDir)
+        private long[] SaveOutputs(IEnumerable<TargetRelativePath> outputs, IFileSystemDirectory targetRoot, IFileSystemDirectory cacheDir)
         {
-            using (var names = cacheDir.CreateTextFile(NamesFileName))
+            var payloadLengths = new List<long>();
+            using var names = cacheDir.CreateTextFile(NamesFileName);
+            foreach (var outputPath in outputs)
             {
-                int idx = 0;
-                foreach (var outputPath in outputs)
+                try
                 {
-                    try
+                    var fileName = payloadLengths.Count.ToString(CultureInfo.InvariantCulture);
+                    var length = -1L;
+                    if (targetRoot.Exists(outputPath))
                     {
-                        // It is possible that the returned path is a special path and does not refer to an existing file
-                        // In this case we only have to save the filename, without its contents
-                        if (targetRoot.Exists(outputPath))
-                        {
-                            targetRoot.CopyFile(outputPath, cacheDir, idx.ToString(CultureInfo.InvariantCulture));
-                        }
-
-                        names.WriteLine("{0};{1}", outputPath.RelativeRoot, outputPath.RelativePath);
-                        idx++;
+                        targetRoot.CopyFile(outputPath, cacheDir, fileName);
+                        length = targetRoot.GetFileSize(outputPath);
+                        if (cacheDir.GetFileSize(fileName) != length)
+                            throw new IOException("Incomplete cached output: " + outputPath);
                     }
-                    catch (IOException ex)
+                    else if (cacheDir.Exists(fileName))
                     {
-                        log.WarnFormat("IOException while reading {0}: {1}", outputPath, ex.Message);
-
-                        if (!outputPath.RelativePath.ToLowerInvariant().EndsWith(".vshost.exe"))
-                            throw;
+                        // No physical payload is expected for a virtual output.
+                        cacheDir.DeleteFile(fileName);
+                        cacheDir.InvalidateCacheFileData(fileName);
                     }
+
+                    names.WriteLine("{0};{1}", outputPath.RelativeRoot, outputPath.RelativePath);
+                    payloadLengths.Add(length);
+                }
+                catch (IOException ex)
+                {
+                    log.WarnFormat("IOException while reading {0}: {1}", outputPath, ex.Message);
+                    if (!outputPath.RelativePath.EndsWith(".vshost.exe", StringComparison.OrdinalIgnoreCase))
+                        throw;
                 }
             }
+
+            return payloadLengths.ToArray();
         }
 
         /// <summary>

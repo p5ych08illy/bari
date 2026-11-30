@@ -101,5 +101,8 @@ modules:
     } else {
         Write-Host 'Mercurial smoke test skipped: hg is not installed.'
     }
+    if ($IsWindows) {
+        & (Join-Path $PSScriptRoot 'test-shared-runtime-output.ps1') -BariPath $BariPath
+    }
     Write-Host "The .NET 10 runtime smoke tests passed. Results: $testRoot"
 } finally { Pop-Location }

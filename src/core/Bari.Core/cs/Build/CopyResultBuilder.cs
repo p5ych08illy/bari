@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Bari.Core.Build.Cache;
 using Bari.Core.Build.Dependencies;
 using Bari.Core.Generic;
@@ -16,6 +17,8 @@ namespace Bari.Core.Build
         private readonly IBuilder sourceBuilder;
         private readonly IFileSystemDirectory targetRoot;
         private readonly IFileSystemDirectory targetDirectory;
+
+        internal bool SynchronizeProductOutput { get; set; }
 
         public CopyResultBuilder(IBuilder sourceBuilder, [TargetRoot] IFileSystemDirectory targetRoot, IFileSystemDirectory targetDirectory)
         {
@@ -71,22 +74,53 @@ namespace Bari.Core.Build
         public override ISet<TargetRelativePath> Run(IBuildContext context)
         {
             var files = context.GetResults(sourceBuilder);
-
-            var result = new HashSet<TargetRelativePath>();
-            var relativeTargetDirectory = targetRoot.GetRelativePath(targetDirectory);
-            foreach (var sourcePath in files)
+            var manifest = SynchronizeProductOutput ? new OutputManifest(targetRoot, targetDirectory, "product") : null;
+            var previous = new HashSet<string>(OutputManifest.PathComparer);
+            if (manifest != null)
             {
-                log.DebugFormat("Copying result {0}...", sourcePath);
-
-                var relativePath = sourcePath.RelativePath;
-                targetRoot.CopyFile(sourcePath, targetDirectory, relativePath);
-
-                result.Add(new TargetRelativePath(relativeTargetDirectory, relativePath));
+                previous.UnionWith(manifest.Read());
+                // Legacy products have no Bari manifest. Use only runtime assets declared by
+                // an existing deployed executable that this build is about to replace.
+                var existingExecutables = files.Select(file => file.RelativePath)
+                    .Where(path => path.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase))
+                    .Where(targetDirectory.Exists)
+                    .Select(path => path.Substring(0, path.Length - ".runtimeconfig.json".Length) + ".deps.json");
+                previous.UnionWith(RuntimeDeploymentFiles.Read(targetDirectory, existingExecutables, runtimePacksOnly: true));
+                if (previous.Count > 0)
+                    manifest.Write(previous);
             }
 
-            return result;
-        }
+            var owned = new HashSet<string>(OutputManifest.PathComparer);
+            var result = new HashSet<TargetRelativePath>();
+            var relativeTargetDirectory = targetRoot.GetRelativePath(targetDirectory);
+            try
+            {
+                foreach (var sourcePath in files)
+                {
+                    log.DebugFormat("Copying result {0}...", sourcePath);
 
+                    var relativePath = sourcePath.RelativePath;
+                    if (manifest == null)
+                        targetRoot.CopyFile(sourcePath, targetDirectory, relativePath);
+                    else if (((LocalFileSystemDirectory)targetRoot).CopyFileWithStatus(sourcePath, targetDirectory, relativePath) ||
+                             previous.Contains(relativePath))
+                        owned.Add(relativePath);
+
+                    result.Add(new TargetRelativePath(relativeTargetDirectory, relativePath));
+                }
+
+                if (previous.Count > 0)
+                    manifest.DeleteExcept(previous, owned);
+                manifest?.Write(owned);
+                return result;
+            }
+            catch
+            {
+                // A failed copy must not turn any later, untouched destination into a Bari output.
+                manifest?.Write(previous.Concat(owned));
+                throw;
+            }
+        }
 
         public override string ToString()
         {
