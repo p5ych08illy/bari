@@ -117,7 +117,10 @@ namespace Bari.Core.Build
 
                             var wrappedBuilder = WrapBuilder(builder, statistics);
 
+                            var outputTracker = builder as ITracksBuildOutputs;
+                            outputTracker?.CaptureOutputOwnership();
                             var builderResult = wrappedBuilder.Run(this);
+                            outputTracker?.ReconcileOutputs(this, builderResult);
 
                             log.DebugFormat("Storing results of {0}: {1}", builder, String.Join(", ", builderResult));
                             partialResults.Add(builder, builderResult);

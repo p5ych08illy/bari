@@ -316,6 +316,11 @@ namespace Bari.Core.Generic
         /// <param name="targetName">Name (relative path) in the target directory</param>
         public void CopyFile(string name, IFileSystemDirectory target, string targetName)
         {
+            CopyFileWithStatus(name, target, targetName);
+        }
+
+        internal bool CopyFileWithStatus(string name, IFileSystemDirectory target, string targetName)
+        {
             var localTarget = target as LocalFileSystemDirectory;
             if (localTarget != null)
             {
@@ -339,10 +344,11 @@ namespace Bari.Core.Generic
                     copy = sourceSize != targetSize || !sourceDate.Equals(targetDate);
                 }
 
-                if (copy)
-                {
-                    File.Copy(Path.Combine(path, name), Path.Combine(localTarget.AbsolutePath, targetName), overwrite: true);
-                }
+                if (!copy)
+                    return false;
+
+                File.Copy(Path.Combine(path, name), Path.Combine(localTarget.AbsolutePath, targetName), overwrite: true);
+                localTarget.InvalidateCacheFileData(targetName);
             }
             else
             {
@@ -350,6 +356,8 @@ namespace Bari.Core.Generic
                 using (var targetStream = target.CreateBinaryFileWithDirectories(targetName))
                     StreamOperations.Copy(sourceStream, targetStream);
             }
+
+            return true;
         }
 
         public void InvalidateCacheFileData()
