@@ -42,6 +42,16 @@ try {
     }
 
     Invoke-Bari @('--target', 'release', 'rebuild', 'main')
+
+    # Check the evaluated SDK property even on hosts that already allow long paths.
+    $project = Join-Path $testRoot 'src/smoke/Smoke/cs/Smoke.csproj'
+    $expectedAssemblyInfo = Join-Path $testRoot 'target/tmp/smoke/Smoke/Smoke.AssemblyInfo.cs'
+    $assemblyInfo = & dotnet msbuild $project -nologo '-getProperty:GeneratedAssemblyInfoFile'
+    if ($LASTEXITCODE -ne 0 -or $assemblyInfo -cne $expectedAssemblyInfo -or
+        -not (Test-Path -LiteralPath $expectedAssemblyInfo -PathType Leaf)) {
+        throw "Expected generated assembly info at '$expectedAssemblyInfo', but MSBuild evaluated '$assemblyInfo'."
+    }
+
     $message = & dotnet target/main/Smoke.dll
     if ($LASTEXITCODE -ne 0) { throw 'The .NET 10 executable failed.' }
     $result = $message | ConvertFrom-Json
@@ -104,5 +114,6 @@ modules:
     if ($IsWindows) {
         & (Join-Path $PSScriptRoot 'test-shared-runtime-output.ps1') -BariPath $BariPath
     }
+    & (Join-Path $PSScriptRoot 'test-assembly-info-path.ps1') -BariPath $BariPath
     Write-Host "The .NET 10 runtime smoke tests passed. Results: $testRoot"
 } finally { Pop-Location }
