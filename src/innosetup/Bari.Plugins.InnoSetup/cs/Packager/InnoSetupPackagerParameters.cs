@@ -8,6 +8,8 @@ namespace Bari.Plugins.InnoSetup.Packager
     {
         private SuiteRelativePath scriptPath;
 
+        public uint? CompilerMajorVersion { get; set; }
+
         public SuiteRelativePath ScriptPath
         {
             get { return scriptPath; }

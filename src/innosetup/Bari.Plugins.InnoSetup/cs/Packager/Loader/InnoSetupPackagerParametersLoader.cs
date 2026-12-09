@@ -28,7 +28,8 @@ namespace Bari.Plugins.InnoSetup.Packager.Loader
         {
             return new Dictionary<string, Action>
             {
-                { "script", () => target.ScriptPath = new SuiteRelativePath(ParseString(value)) }
+                { "script", () => target.ScriptPath = new SuiteRelativePath(ParseString(value)) },
+                { "compiler-major-version", () => target.CompilerMajorVersion = ParseUint32(value) }
             };
         }
     }
